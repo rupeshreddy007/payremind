@@ -1,4 +1,4 @@
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -60,13 +60,65 @@ def test_errors(client, user):
 def test_scheduler_sends_once_then_daily_until_paid(client, user):
     p = client.post(f"/users/{user['id']}/payments", json=cook()).json()
     t = datetime.fromisoformat(p["next_remind_at"])
-    assert A.run_scheduler_once(t) == 1
-    assert A.run_scheduler_once(t) == 0                  # no duplicate in the same run window
-    assert A.run_scheduler_once(t + A.timedelta(days=1)) == 1   # next day nags again
+    assert A.run_scheduler_once(t) == {"queued": 1, "sent": 1, "retry": 0, "failed": 0}
+    assert A.run_scheduler_once(t)["queued"] == 0                  # no duplicate
+    assert A.run_scheduler_once(t + timedelta(days=1))["sent"] == 1   # next day nags again
     client.post(f"/payments/{p['id']}/paid")
-    assert A.run_scheduler_once(t + A.timedelta(days=2)) == 0   # paid -> silent
+    assert A.run_scheduler_once(t + timedelta(days=2))["queued"] == 0  # paid -> silent
     nxt = datetime.fromisoformat(client.get(f"/payments/{p['id']}").json()["next_remind_at"])
-    assert nxt > t + A.timedelta(days=20)                # moved to next month
+    assert nxt > t + timedelta(days=20)                # moved to next month
+    assert len(client.get(f"/users/{user['id']}/notifications").json()) == 2
+
+
+def test_failed_send_retries_with_backoff_then_fails(client, user, monkeypatch):
+    p = client.post(f"/users/{user['id']}/payments", json=cook()).json()
+    t = datetime.fromisoformat(p["next_remind_at"])
+
+    def broken(phone, msg):
+        raise RuntimeError("SMS provider down")
+    monkeypatch.setattr(A, "send_notification", broken)
+
+    assert A.run_scheduler_once(t)["retry"] == 1
+    job = client.get("/admin/jobs").json()[0]
+    assert job["status"] == "PENDING" and job["attempts"] == 1 and "provider down" in job["last_error"]
+    assert A.process_jobs(t)["retry"] == 0             # backoff: not retried immediately
+    for i in range(1, A.MAX_ATTEMPTS):                  # jump past each backoff
+        stats = A.process_jobs(t + timedelta(minutes=20 * i))
+    assert stats["failed"] == 1
+    assert client.get("/admin/jobs?status=FAILED").json()[0]["attempts"] == A.MAX_ATTEMPTS
+
+
+def test_recovers_from_transient_failure(client, user, monkeypatch):
+    p = client.post(f"/users/{user['id']}/payments", json=cook()).json()
+    t = datetime.fromisoformat(p["next_remind_at"])
+    calls = []
+
+    def flaky(phone, msg):
+        calls.append(msg)
+        if len(calls) == 1:
+            raise RuntimeError("timeout")
+    monkeypatch.setattr(A, "send_notification", flaky)
+    assert A.run_scheduler_once(t)["retry"] == 1
+    assert A.process_jobs(t + timedelta(minutes=2))["sent"] == 1
+
+
+def test_crashed_worker_job_is_picked_up_again(client, user):
+    p = client.post(f"/users/{user['id']}/payments", json=cook()).json()
+    t = datetime.fromisoformat(p["next_remind_at"])
+    A.enqueue_due_reminders(t)
+    assert A.claim_next_job(t) is not None              # worker claims it, then "crashes"
+    assert A.claim_next_job(t) is None                  # locked: nobody else takes it
+    later = t + timedelta(minutes=A.LOCK_MINUTES + 1)
+    assert A.process_jobs(later)["sent"] == 1           # lock expired -> retried
+
+
+def test_paying_cancels_queued_job(client, user):
+    p = client.post(f"/users/{user['id']}/payments", json=cook()).json()
+    t = datetime.fromisoformat(p["next_remind_at"])
+    A.enqueue_due_reminders(t)                          # queued but not yet sent
+    client.post(f"/payments/{p['id']}/paid")
+    assert A.process_jobs(t)["sent"] == 0
+    assert client.get("/admin/jobs?status=CANCELLED").json()[0]["payment_id"] == p["id"]
 
 
 def test_mark_paid_twice_is_safe(client, user):

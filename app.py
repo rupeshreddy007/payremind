@@ -44,7 +44,8 @@ CATEGORIES = {"STAFF": {"cook", "cleaner", "driver", "dog_walker"},
 #   users          {_id, name, phone (unique), timezone}
 #   payments       {_id, user_id, type, category, payee_name, amount, due_day,
 #                   remind_days_before, timezone, next_remind_at, last_paid_month, active}
-#   notifications  {_id, payment_id, user_id, message, sent_at}
+#   reminder_jobs  {_id, payment_id, user_id, phone, message, remind_date, status,
+#                   attempts, run_at, locked_until, last_error, sent_at}   <- the queue
 _db = None
 
 
@@ -62,7 +63,10 @@ def init_db():
     # The scheduler's query: active payments whose next_remind_at has passed
     db.payments.create_index([("active", ASCENDING), ("next_remind_at", ASCENDING)])
     db.payments.create_index("user_id")
-    db.notifications.create_index([("user_id", ASCENDING), ("sent_at", DESCENDING)])
+    # Job queue: workers look for ready jobs by status + run_at; one job per payment per day
+    db.reminder_jobs.create_index([("status", ASCENDING), ("run_at", ASCENDING)])
+    db.reminder_jobs.create_index([("payment_id", ASCENDING), ("remind_date", ASCENDING)], unique=True)
+    db.reminder_jobs.create_index([("user_id", ASCENDING), ("created_at", DESCENDING)])
 
 
 def oid(value: str) -> ObjectId:
@@ -136,41 +140,118 @@ class PaymentIn(BaseModel):
         return self
 
 
-# ----------------------------------------------------------------- scheduler
+# ----------------------------------------------------------------- scheduler + job queue
+# Two stages, both plain Python on MongoDB (no SQS/Redis needed):
+#
+#   1. PRODUCER  enqueue_due_reminders(): finds payments whose next_remind_at has
+#      passed and inserts one document per reminder into `reminder_jobs`.
+#   2. WORKER    process_jobs(): claims jobs one at a time, sends them, and on
+#      failure retries with exponential backoff (1, 2, 4, 8 min); after
+#      MAX_ATTEMPTS the job is marked FAILED (our "dead-letter" state).
+#
+# Job lifecycle:  PENDING -> PROCESSING -> SENT
+#                               |-> PENDING again (retry later) -> ... -> FAILED
+#                 PENDING -> CANCELLED (user marked paid / deleted the payment)
+#
+# Safe with many workers: a job is claimed with find_one_and_update, which is
+# atomic, so two workers can never grab the same job. If a worker crashes
+# mid-send, its lock expires after LOCK_MINUTES and another worker retries it.
+MAX_ATTEMPTS = 5
+LOCK_MINUTES = 5
+SEND_RATE_PER_RUN = 500        # simple rate limit: max sends per worker run
+
+
 def send_notification(phone: str, message: str):
-    """Swap this for FCM push / SMS / WhatsApp in production."""
+    """Swap this for FCM push / SMS / WhatsApp in production. Raise on failure."""
     print(f"[NOTIFY] {phone}: {message}", flush=True)
 
 
-def run_scheduler_once(now: Optional[datetime] = None) -> int:
-    now = now or datetime.now(timezone.utc)
+def reminder_message(p: dict, local_today: date) -> str:
+    due_date = due_date_in(local_today.year, local_today.month, p["due_day"])
+    if due_date < local_today - timedelta(days=20):      # reminder window spans month end
+        due_date = due_date_in(*next_month(local_today), p["due_day"])
+    days = (due_date - local_today).days
+    when = "today" if days == 0 else (f"in {days} day(s)" if days > 0 else f"OVERDUE by {-days} day(s)")
+    return f"Pay {p['payee_name']} ({p['category']}) Rs {p['amount']} - due {when} ({due_date})"
+
+
+def enqueue_due_reminders(now: datetime) -> int:
+    """PRODUCER: turn due payments into jobs."""
     db = get_db()
-    sent = 0
-    due = db.payments.find({"active": True, "next_remind_at": {"$lte": now}}).sort("next_remind_at", 1).limit(1000)
+    queued = 0
+    due = db.payments.find({"active": True, "next_remind_at": {"$lte": now}}).sort("next_remind_at", 1).limit(5000)
     for p in list(due):
-        tz = p["timezone"]
-        local_today = now.astimezone(ZoneInfo(tz)).date()
+        local_today = now.astimezone(ZoneInfo(p["timezone"])).date()
         # Next reminder: tomorrow 9 AM in the user's timezone (keep nagging until paid).
-        nxt = at_9am_utc(local_today + timedelta(days=1), tz)
-        # Claim it atomically: the update only matches if nobody moved next_remind_at
-        # since we read it, so two scheduler instances can't both send it.
+        nxt = at_9am_utc(local_today + timedelta(days=1), p["timezone"])
+        # Claim the payment atomically so two schedulers can't both enqueue it.
         claimed = db.payments.update_one(
             {"_id": p["_id"], "next_remind_at": p["next_remind_at"], "active": True},
             {"$set": {"next_remind_at": nxt}})
         if claimed.modified_count == 0:
             continue
-        due_date = due_date_in(local_today.year, local_today.month, p["due_day"])
-        if due_date < local_today - timedelta(days=20):      # reminder window spans month end
-            due_date = due_date_in(*next_month(local_today), p["due_day"])
-        days = (due_date - local_today).days
-        when = "today" if days == 0 else (f"in {days} day(s)" if days > 0 else f"OVERDUE by {-days} day(s)")
-        msg = f"Pay {p['payee_name']} ({p['category']}) Rs {p['amount']} - due {when} ({due_date})"
         user = db.users.find_one({"_id": p["user_id"]})
-        send_notification(user["phone"], msg)
-        db.notifications.insert_one({"payment_id": p["_id"], "user_id": p["user_id"],
-                                     "message": msg, "sent_at": now})
-        sent += 1
-    return sent
+        try:
+            db.reminder_jobs.insert_one({
+                "payment_id": p["_id"], "user_id": p["user_id"], "phone": user["phone"],
+                "message": reminder_message(p, local_today),
+                "remind_date": local_today.isoformat(),      # unique with payment_id: max 1 job/day
+                "status": "PENDING", "attempts": 0, "run_at": now,
+                "locked_until": None, "last_error": None, "created_at": now})
+            queued += 1
+        except DuplicateKeyError:
+            pass                                             # already queued today
+    return queued
+
+
+def claim_next_job(now: datetime) -> Optional[dict]:
+    """Atomically take one job: a ready PENDING job, or one whose worker died."""
+    return get_db().reminder_jobs.find_one_and_update(
+        {"$or": [{"status": "PENDING", "run_at": {"$lte": now}},
+                 {"status": "PROCESSING", "locked_until": {"$lt": now}}]},
+        {"$set": {"status": "PROCESSING", "locked_until": now + timedelta(minutes=LOCK_MINUTES)}},
+        sort=[("run_at", ASCENDING)],
+        return_document=ReturnDocument.AFTER)
+
+
+def process_jobs(now: datetime, limit: int = SEND_RATE_PER_RUN) -> dict:
+    """WORKER: send claimed jobs; retry failures with backoff; give up after MAX_ATTEMPTS."""
+    db = get_db()
+    stats = {"sent": 0, "retry": 0, "failed": 0}
+    for _ in range(limit):
+        job = claim_next_job(now)
+        if job is None:
+            break
+        attempts = job["attempts"] + 1
+        try:
+            send_notification(job["phone"], job["message"])
+        except Exception as e:
+            if attempts >= MAX_ATTEMPTS:
+                db.reminder_jobs.update_one({"_id": job["_id"]}, {"$set": {
+                    "status": "FAILED", "attempts": attempts, "last_error": str(e)[:300]}})
+                print(f"[JOB FAILED] {job['_id']}: {e}", flush=True)   # alert on this in production
+                stats["failed"] += 1
+            else:
+                backoff = timedelta(minutes=2 ** (attempts - 1))        # 1, 2, 4, 8 minutes
+                db.reminder_jobs.update_one({"_id": job["_id"]}, {"$set": {
+                    "status": "PENDING", "attempts": attempts, "run_at": now + backoff,
+                    "locked_until": None, "last_error": str(e)[:300]}})
+                stats["retry"] += 1
+            continue
+        db.reminder_jobs.update_one({"_id": job["_id"]}, {"$set": {
+            "status": "SENT", "attempts": attempts, "sent_at": now, "locked_until": None}})
+        stats["sent"] += 1
+    return stats
+
+
+def cancel_pending_jobs(payment_id) -> None:
+    get_db().reminder_jobs.update_many({"payment_id": payment_id, "status": "PENDING"},
+                                       {"$set": {"status": "CANCELLED"}})
+
+
+def run_scheduler_once(now: Optional[datetime] = None) -> dict:
+    now = now or datetime.now(timezone.utc)
+    return {"queued": enqueue_due_reminders(now), **process_jobs(now)}
 
 
 async def scheduler_loop():
@@ -266,6 +347,7 @@ def delete_payment(payment_id: str):
     p = get_payment(payment_id)
     # soft delete: keeps the history, and the scheduler ignores inactive documents
     get_db().payments.update_one({"_id": p["_id"]}, {"$set": {"active": False, "next_remind_at": None}})
+    cancel_pending_jobs(p["_id"])
 
 
 @app.post("/payments/{payment_id}/paid")
@@ -285,14 +367,23 @@ def mark_paid(payment_id: str):
     updated = get_db().payments.find_one_and_update(
         {"_id": p["_id"]}, {"$set": {"last_paid_month": month, "next_remind_at": nxt}},
         return_document=ReturnDocument.AFTER)
+    cancel_pending_jobs(p["_id"])          # don't send a queued reminder for something already paid
     return out(updated)
 
 
 @app.get("/users/{user_id}/notifications")
 def list_notifications(user_id: str):
+    """Reminders sent to this user."""
     user = get_user(user_id)
-    cur = get_db().notifications.find({"user_id": user["_id"]}).sort("sent_at", -1).limit(50)
+    cur = get_db().reminder_jobs.find({"user_id": user["_id"], "status": "SENT"}).sort("sent_at", -1).limit(50)
     return [out(n) for n in cur]
+
+
+@app.get("/admin/jobs")
+def list_jobs(status: Optional[Literal["PENDING", "PROCESSING", "SENT", "FAILED", "CANCELLED"]] = None):
+    """Demo/ops view of the queue, e.g. ?status=FAILED to see what needs attention."""
+    query = {"status": status} if status else {}
+    return [out(j) for j in get_db().reminder_jobs.find(query).sort("created_at", -1).limit(100)]
 
 
 @app.post("/admin/run-scheduler")
@@ -300,4 +391,4 @@ def trigger_scheduler(now: Optional[datetime] = None):
     """For demos: run the scheduler now, optionally pretending it is another time."""
     if now and now.tzinfo is None:
         raise HTTPException(422, "now must include a timezone, e.g. 2026-12-05T03:31:00Z")
-    return {"reminders_sent": run_scheduler_once(now)}
+    return run_scheduler_once(now)
